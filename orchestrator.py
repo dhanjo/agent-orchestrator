@@ -161,23 +161,36 @@ class Orchestrator:
             print(f"    ⏳  Report status: {state} ...")
             await asyncio.sleep(poll_interval)
 
-    async def report_download_to_file(self, task_id: str, fmt: str = "markdown") -> str:
-        """Download report from Report Agent and save to disk. Returns file path."""
+    async def report_download_to_file(self, task_id: str, fmt: str = "pdf") -> str:
+        """Download report from Report Agent and save to disk. Tries PDF first, falls back to markdown."""
         import os, datetime
         os.makedirs(REPORTS_DIR, exist_ok=True)
 
-        endpoint = f"{self.report.base_url}/report/download/{task_id}/{fmt}"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(endpoint)
-            resp.raise_for_status()
+        formats_to_try = [fmt, "markdown"] if fmt != "markdown" else ["markdown"]
 
-        ext = {"markdown": "md", "html": "html", "pdf": "pdf"}.get(fmt, fmt)
+        for try_fmt in formats_to_try:
+            endpoint = f"{self.report.base_url}/report/download/{task_id}/{try_fmt}"
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.get(endpoint)
+
+                if resp.status_code == 503 and try_fmt == "pdf":
+                    print(f"    ⚠️  PDF not available (WeasyPrint missing), trying markdown...")
+                    continue
+                resp.raise_for_status()
+                break  # success
+            except httpx.HTTPError:
+                if try_fmt != formats_to_try[-1]:
+                    continue
+                raise
+
+        ext = {"markdown": "md", "html": "html", "pdf": "pdf"}.get(try_fmt, try_fmt)
         ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"security-report-{ts}.{ext}"
         filepath = os.path.join(REPORTS_DIR, filename)
 
-        mode = "wb" if fmt == "pdf" else "w"
-        content = resp.content if fmt == "pdf" else resp.text
+        mode = "wb" if try_fmt == "pdf" else "w"
+        content = resp.content if try_fmt == "pdf" else resp.text
         with open(filepath, mode) as f:
             f.write(content)
 
@@ -235,7 +248,7 @@ class Orchestrator:
             # Report Agent can complete immediately if findings_json is provided
             total_elapsed = time.perf_counter() - start
             report_answer = _extract_text_from_task(report_task)
-            filepath = await self.report_download_to_file(report_id, fmt="markdown")
+            filepath = await self.report_download_to_file(report_id)
             print(f"\n🎉  [Report] Task {report_id[:8]}... completed immediately!")
             print(f"    Total pipeline time: {total_elapsed:.2f}s")
             print(f"    Saved to: {filepath}")
@@ -253,7 +266,7 @@ class Orchestrator:
         if final_state == "completed":
             report_answer = _extract_text_from_task(final_task)
             report_id = final_task.get("id", report_id)
-            filepath = await self.report_download_to_file(report_id, fmt="markdown")
+            filepath = await self.report_download_to_file(report_id)
             print(f"\n🎉  [Report] Completed in {total_elapsed:.2f}s total")
             print(f"    Saved to: {filepath}")
             print(f"\n{'─' * 60}")
